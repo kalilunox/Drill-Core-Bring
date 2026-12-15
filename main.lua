@@ -135,7 +135,7 @@ local function getItemPosition(item)
 end
 
 local function normalized(value)
-    return tostring(value or ""):lower():gsub("[^%w]", "")
+    return (tostring(value or ""):lower():gsub("[^%w]", ""))
 end
 
 local function hasTagSafe(instance, tag)
@@ -216,7 +216,10 @@ local function getItemCategory(item)
         return "Corpses"
     end
 
-    if category == "ore" or category == "bar" or name:find("ore", 1, true) then
+    if category == "ore" or category == "bar"
+        or item.Name:lower():find("%f[%a]ore%f[%A]")
+        or (name:find("ore$") and not name:find("core$") and not name:find("store$")
+            and not name:find("more$") and not name:find("score$")) then
         return "Ores"
     end
 
@@ -707,7 +710,15 @@ end
 
 -- Rayfield UI
 local startCollector, stopCollector
-local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+local env = (getgenv and getgenv()) or _G
+if env.DTEC_Cleanup then pcall(env.DTEC_Cleanup) end
+local rayOk, Rayfield = pcall(function()
+    return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+end)
+if not rayOk or not Rayfield then
+    warn("[DTEC Bring] Rayfield не загрузился: " .. tostring(Rayfield))
+    return
+end
 local Window = Rayfield:CreateWindow({
     Name = "DTEC | Bring & Collect",
     LoadingTitle = "Drill to Earth's Core",
@@ -750,7 +761,8 @@ local categoryTitles = {
     Ores="Руды", Scrap="Металлолом", Consumables="Расходники",
     Other="Прочее", Corpses="Трупы", Bounties="Награды"
 }
-for name, title in pairs(categoryTitles) do
+for _, name in ipairs({"Shards", "Gear", "Valuables", "Ores", "Scrap", "Consumables", "Other", "Corpses", "Bounties"}) do
+    local title = categoryTitles[name]
     FilterTab:CreateToggle({
         Name = title,
         CurrentValue = State.Categories[name],
@@ -784,6 +796,14 @@ stopCollector = function(reason)
     restoreMotion(State.Motion)
     setStatus(reason or "Остановлено")
     log(reason or "Остановлено")
+end
+
+env.DTEC_Cleanup = function()
+    State.Closed = true
+    State.Running = false
+    State.Generation = State.Generation + 1
+    pcall(restoreMotion, State.Motion)
+    pcall(function() Rayfield:Destroy() end)
 end
 
 local function processItem(entry, generation)
