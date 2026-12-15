@@ -446,6 +446,7 @@ local function clearDragTarget()
     end
 end
 
+-- DTEC v2: teleport
 local function beginMotion()
     local character, humanoid, root = getCharacter()
     if not character or not root then return nil, "Персонаж или HumanoidRootPart не найден" end
@@ -464,6 +465,23 @@ local function beginMotion()
             part.CanCollide = false
         end
     end
+
+    -- Персонаж "приколочен" к точке: не падает и не застревает в стенах.
+    State.Hold = root.CFrame
+    snapshot.HoldConnection = RunService.Heartbeat:Connect(function()
+        local hold = State.Hold
+        if hold and root.Parent then
+            root.CFrame = hold
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+        end
+    end)
+    snapshot.NoclipConnection = RunService.Stepped:Connect(function()
+        for part in pairs(snapshot.Collisions) do
+            if part.Parent then part.CanCollide = false end
+        end
+    end)
+
     State.Motion = snapshot
     return snapshot
 end
@@ -471,6 +489,14 @@ end
 local function restoreMotion(snapshot)
     snapshot = snapshot or State.Motion
     if not snapshot then return end
+    for _, key in ipairs({"HoldConnection", "NoclipConnection"}) do
+        local connection = snapshot[key]
+        if connection then
+            pcall(function() connection:Disconnect() end)
+            snapshot[key] = nil
+        end
+    end
+    if State.Motion == snapshot then State.Hold = nil end
     for part, oldValue in pairs(snapshot.Collisions) do
         if part and part.Parent then
             pcall(function() part.CanCollide = oldValue end)
@@ -482,36 +508,51 @@ local function restoreMotion(snapshot)
     if State.Motion == snapshot then State.Motion = nil end
 end
 
+local function ensureMotion()
+    local character = LocalPlayer.Character
+    if State.Motion and State.Motion.Character ~= character then
+        restoreMotion(State.Motion)
+    end
+    if State.Motion then return State.Motion end
+    return beginMotion()
+end
+
+local function teleportHome()
+    local home = State.Home
+    local character, humanoid, root = getCharacter()
+    if not home or not root then return false end
+    State.Hold = State.Motion and home or nil
+    pcall(function()
+        root.CFrame = home
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end)
+    return true
+end
+
+-- Мгновенный телепорт (без полёта)
 local function moveTo(position, generation)
     local character, humanoid, root = getCharacter()
     if not character or not root then return false, "Персонаж не готов" end
+    local target = CFrame.new(position)
 
-    local delta = position - root.Position
-    local distance = delta.Magnitude
-    local timeout = math.min(30, distance / math.max(100, State.Speed) + 5)
-    local deadline = os.clock() + timeout
-
-    while State.Running and State.Generation == generation and distance > 3 and os.clock() < deadline do
-        if LocalPlayer.Character ~= character or not root.Parent then
-            return false, "Персонаж сменился во время перемещения"
+    for _ = 1, 4 do
+        if not State.Running or State.Generation ~= generation then
+            return false, "Остановлено"
         end
-        delta = position - root.Position
-        distance = delta.Magnitude
-        if distance <= 3 then break end
-        local step = math.min(distance, math.max(100, State.Speed) * 0.05)
-        local nextPosition = root.Position + delta.Unit * step
+        if LocalPlayer.Character ~= character or not root.Parent then
+            return false, "Персонаж сменился во время телепорта"
+        end
+        if State.Motion then State.Hold = target end
         pcall(function()
-            root.CFrame = CFrame.lookAt(nextPosition, position)
+            root.CFrame = target
             root.AssemblyLinearVelocity = Vector3.zero
             root.AssemblyAngularVelocity = Vector3.zero
         end)
-        task.wait(0.05)
+        task.wait(0.1)
+        if (root.Position - position).Magnitude <= 6 then return true end
     end
-
-    if not State.Running or State.Generation ~= generation then
-        return false, "Остановлено"
-    end
-    return distance <= 6, distance <= 6 and nil or "Не удалось дойти до предмета"
+    return false, "Не удалось телепортироваться к предмету"
 end
 
 local function itemStillInWorld(item)
@@ -748,7 +789,7 @@ State.LogLabel = {Parent = true, Set = function(_, value)
     pcall(function() logParagraph:Set({Title = "Последнее событие", Content = tostring(value)}) end)
 end}
 
-MainTab:CreateButton({Name = "START · Начать сбор", Callback = function()
+MainTab:CreateButton({Name = "START · Старт фарма (точка возврата = здесь)", Callback = function()
     if startCollector then startCollector() end
 end})
 MainTab:CreateButton({Name = "STOP · Остановить", Callback = function()
@@ -790,9 +831,14 @@ SettingsTab:CreateButton({Name = "Закрыть меню", Callback = function(
 end})
 
 stopCollector = function(reason)
+    local wasRunning = State.Running
     State.Running = false
     State.Generation = State.Generation + 1
     clearDragTarget()
+    if wasRunning and State.Home and State.Motion then
+        teleportHome()
+        task.wait(0.25)
+    end
     restoreMotion(State.Motion)
     setStatus(reason or "Остановлено")
     log(reason or "Остановлено")
@@ -806,62 +852,127 @@ env.DTEC_Cleanup = function()
     pcall(function() Rayfield:Destroy() end)
 end
 
-local function processItem(entry, generation)
-    local item = entry.Item
-    if not itemStillInWorld(item) then return true end
-    if isShopItem(item) then
-        return false, "Пропуск магазина"
+-- DTEC v2: проверка подбора, повтор попыток, возврат на точку при полном инвентаре
+local function reasonIsFull(reason)
+    return tostring(reason or ""):find("заполнен", 1, true) ~= nil
+end
+
+local function bagIsFull()
+    local count, capacity = readSackCount()
+    return count ~= nil and capacity ~= nil and capacity > 0 and count >= capacity
+end
+
+local function itemOnGround(item)
+    if not itemStillInWorld(item) then return false end
+    local character = LocalPlayer.Character
+    if character and item:IsDescendantOf(character) then return false end
+    return true
+end
+
+local function verifyCollected(item, beforeCount, generation)
+    local deadline = os.clock() + 1.2
+    while State.Running and State.Generation == generation and os.clock() < deadline do
+        if not itemOnGround(item) then return true end
+        local now = readSackCount()
+        if beforeCount and now and now > beforeCount then return true end
+        task.wait(0.06)
+    end
+    return not itemOnGround(item)
+end
+
+local function collectItem(entry, item, generation)
+    local inventoryCollected, inventoryError = tryCarryInventory(item, generation)
+    if inventoryCollected then return true end
+    if not State.Running or State.Generation ~= generation then
+        return false, "Остановлено"
     end
 
-    local motion, motionError = beginMotion()
-    if not motion then return false, motionError end
+    local viaInteraction = entry.Kind == "Gear" or entry.Kind == "Shards"
+    local collected, collectError
+    if viaInteraction then
+        collected, collectError = collectWithInteraction(item, generation)
+    else
+        collected, collectError = collectWithBag(item, generation)
+    end
+    if collected then return true end
 
-    local ok, success, reason = pcall(function()
-        local position = getItemPosition(item) or entry.Position
-        if not position then return false, "Не удалось получить координаты" end
+    local text = tostring(inventoryError or "") .. " | " .. tostring(collectError or "нет подтверждения")
+    local full
+    if viaInteraction then
+        full = reasonIsFull(inventoryError)
+    else
+        full = reasonIsFull(collectError) or bagIsFull()
+    end
+    return false, text, full
+end
 
-        pcall(function()
-            LocalPlayer:RequestStreamAroundAsync(position, 0.5)
-        end)
+-- Возвращает: "ok" | "gone" | "full" | "stopped" | "fail", причина
+local function processItem(entry, generation)
+    local item = entry.Item
+    if not itemOnGround(item) then return "gone" end
+    if isShopItem(item) then return "fail", "Пропуск магазина" end
 
-        local moved, moveError = moveTo(position + Vector3.new(0, 3, 0), generation)
-        if not moved then return false, moveError end
-        task.wait(0.12)
-        if not State.Running or State.Generation ~= generation then return false, "Остановлено" end
+    local ok, status, reason = pcall(function()
+        local lastReason = "нет подтверждения"
+        for attempt = 1, 3 do
+            if not State.Running or State.Generation ~= generation then
+                return "stopped", "Остановлено"
+            end
+            if not itemOnGround(item) then
+                if attempt > 1 then return "ok" end
+                return "gone"
+            end
 
-        -- Some world drops are handled by CarryInventoryService, while sack
-        -- loot is handled by the active Sack tool. Try the inventory service
-        -- first; it returns false for objects that belong in the sack instead.
-        local inventoryCollected, inventoryError = tryCarryInventory(item, generation)
-        if inventoryCollected then return true end
-        if not State.Running or State.Generation ~= generation then
-            return false, "Остановлено"
+            local position = getItemPosition(item) or entry.Position
+            if not position then return "fail", "Не удалось получить координаты" end
+
+            pcall(function()
+                LocalPlayer:RequestStreamAroundAsync(position, 0.5)
+            end)
+
+            local moved, moveError = moveTo(position + Vector3.new(0, 3, 0), generation)
+            if moved then
+                task.wait(0.12)
+                local beforeCount = readSackCount()
+                local collected, collectError, full = collectItem(entry, item, generation)
+                if collected then
+                    -- К следующему предмету идём только после проверки, что этот собран
+                    if verifyCollected(item, beforeCount, generation) then
+                        return "ok"
+                    end
+                    lastReason = "Подбор не подтвердился проверкой"
+                else
+                    lastReason = tostring(collectError or "нет подтверждения")
+                    if full then return "full", lastReason end
+                end
+            else
+                lastReason = tostring(moveError or "Не удалось телепортироваться")
+            end
+            task.wait(0.25)
         end
-
-        if entry.Kind == "Gear" or entry.Kind == "Shards" then
-            local collected, collectError = collectWithInteraction(item, generation)
-            if collected then return true end
-            return false, tostring(inventoryError or "") .. " | " .. tostring(collectError or "Interact не подтвердил подбор")
-        end
-
-        local collected, collectError = collectWithBag(item, generation)
-        if collected then return true end
-        return false, tostring(inventoryError or "") .. " | " .. tostring(collectError or "Мешок не подтвердил подбор")
+        return "fail", lastReason
     end)
 
-    restoreMotion(motion)
-    clearDragTarget()
-
-    if not ok then return false, tostring(success) end
-    return success == true, reason
+    if not ok then return "fail", tostring(status) end
+    return status, reason
 end
 
 startCollector = function()
     if State.Running then return end
+
+    -- Точка возврата = место, где нажали START
+    local _, _, startRoot = getCharacter()
+    if not startRoot then
+        setStatus("Персонаж не готов")
+        log("Персонаж не готов, нажми START ещё раз")
+        return
+    end
+    State.Home = startRoot.CFrame
+
     State.Generation = State.Generation + 1
     local generation = State.Generation
     State.Running = true
-    log("Подключение игровых сервисов...")
+    log("Точка возврата сохранена · подключение игровых сервисов...")
     setStatus("Подключение ToolService и InteractionService")
 
     task.spawn(function()
@@ -872,6 +983,7 @@ startCollector = function()
             log(bindError)
             return
         end
+        if not State.Running or State.Generation ~= generation then return end
 
         local bag = getBag()
         local sack, capacity = readSackCount()
@@ -883,41 +995,78 @@ startCollector = function()
             .. " | счётчик: " .. (sack and (tostring(sack) .. "/" .. tostring(capacity)) or "не найден")
             .. " | позиция: " .. tostring(root ~= nil))
 
-        if not root then
+        local motion, motionError = ensureMotion()
+        if not motion then
             State.Running = false
             setStatus("Персонаж не готов")
+            log(motionError)
             return
         end
 
-        while State.Running and State.Generation == generation and not State.Closed do
-            local entries, totalItems = scanItems()
-            if #entries == 0 then
-                setStatus("Нет подходящих предметов · объектов в Items: " .. tostring(totalItems))
-                task.wait(0.8)
-            else
-                local entry = entries[1]
-                local label = categoryTitles[entry.Kind] or entry.Kind
-                setStatus("Подбор: " .. label .. " · " .. tostring(entry.Item.Name))
-
-                local collected, reason = processItem(entry, generation)
-                if collected then
-                    State.Picked = State.Picked + 1
-                    State.Processed[entry.Item] = true
-                    refreshStats()
-                    log("Подобрано: " .. tostring(entry.Item.Name))
+        local stopReason
+        local okRun, runError = pcall(function()
+            while State.Running and State.Generation == generation and not State.Closed do
+                if not ensureMotion() then
+                    setStatus("Жду персонажа...")
+                    task.wait(1)
                 else
-                    State.Failed = State.Failed + 1
-                    State.RetryAt[entry.Item] = os.clock() + 8
-                    refreshStats()
-                    log("Не собрано: " .. tostring(entry.Item.Name) .. " | " .. tostring(reason or "нет подтверждения"))
-                end
+                    local entries, totalItems = scanItems()
+                    if #entries == 0 then
+                        setStatus("Нет подходящих предметов · объектов в Items: " .. tostring(totalItems))
+                        task.wait(0.8)
+                    else
+                        local entry = entries[1]
+                        local label = categoryTitles[entry.Kind] or entry.Kind
+                        setStatus("Подбор: " .. label .. " · " .. tostring(entry.Item.Name))
 
-                local waitTime = State.Delay
-                local deadline = os.clock() + waitTime
-                while State.Running and State.Generation == generation and os.clock() < deadline do
-                    task.wait(0.03)
+                        local result, reason = processItem(entry, generation)
+                        if result == "ok" then
+                            State.Picked = State.Picked + 1
+                            State.Processed[entry.Item] = true
+                            refreshStats()
+                            log("Подобрано: " .. tostring(entry.Item.Name))
+                        elseif result == "gone" then
+                            State.Processed[entry.Item] = true
+                        elseif result == "full" then
+                            log("Полный инвентарь: " .. tostring(reason))
+                            stopReason = "Инвентарь полон · вернулся на точку старта. Освободи место и нажми START"
+                            break
+                        elseif result == "stopped" then
+                            -- цикл завершится по условию while
+                        else
+                            State.Failed = State.Failed + 1
+                            State.RetryAt[entry.Item] = os.clock() + 8
+                            refreshStats()
+                            log("Не собрано: " .. tostring(entry.Item.Name) .. " | " .. tostring(reason or "нет подтверждения"))
+                        end
+
+                        local deadline = os.clock() + State.Delay
+                        while State.Running and State.Generation == generation and os.clock() < deadline do
+                            task.wait(0.03)
+                        end
+                    end
                 end
             end
+        end)
+        if not okRun then
+            stopReason = "Ошибка цикла: " .. tostring(runError)
+        end
+
+        -- Цикл закончился сам (полный инвентарь / ошибка), а не кнопкой STOP
+        if State.Generation == generation then
+            State.Running = false
+            State.Generation = State.Generation + 1
+            local endGeneration = State.Generation
+            teleportHome()
+            task.wait(0.25)
+            if State.Generation == endGeneration then
+                restoreMotion(State.Motion)
+                clearDragTarget()
+            end
+        end
+        if stopReason then
+            setStatus(stopReason)
+            log(stopReason)
         end
     end)
 end
