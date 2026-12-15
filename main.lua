@@ -56,6 +56,18 @@ local State = {
     Motion = nil,
 }
 
+local categoryTitles = {
+    Shards = "Осколки",
+    Gear = "Снаряжение",
+    Valuables = "Ценности",
+    Ores = "Руды",
+    Scrap = "Металлолом",
+    Consumables = "Расходники",
+    Other = "Прочее",
+    Corpses = "Трупы",
+    Bounties = "Награды",
+}
+
 local Knit, ToolService, InteractionService, DragController
 local CarryInventoryService, ToolController
 
