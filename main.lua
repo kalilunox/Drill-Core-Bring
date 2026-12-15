@@ -750,7 +750,7 @@ local categoryTitles = {
     Ores="Руды", Scrap="Металлолом", Consumables="Расходники",
     Other="Прочее", Corpses="Трупы", Bounties="Награды"
 }
-for name, title in pairs(titles) do
+for name, title in pairs(categoryTitles) do
     FilterTab:CreateToggle({
         Name = title,
         CurrentValue = State.Categories[name],
