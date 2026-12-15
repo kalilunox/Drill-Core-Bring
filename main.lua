@@ -852,6 +852,314 @@ env.DTEC_Cleanup = function()
     pcall(function() Rayfield:Destroy() end)
 end
 
+-- DTEC v3: продажа
+State.AutoSell = true
+State.SellPoint = nil
+State.LastSellPicked = nil
+
+local function textLooksLikeSell(text)
+    text = tostring(text or "")
+    return text:lower():find("sell", 1, true) ~= nil
+        or text:find("прод", 1, true) ~= nil
+        or text:find("Прод", 1, true) ~= nil
+        or text:find("ПРОД", 1, true) ~= nil
+end
+
+local function instancePosition(instance)
+    if not instance then return nil end
+    if instance:IsA("Attachment") then return instance.WorldPosition end
+    return getItemPosition(instance)
+end
+
+local function promptLooksLikeSell(prompt)
+    if textLooksLikeSell(prompt.ActionText) or textLooksLikeSell(prompt.ObjectText)
+        or textLooksLikeSell(prompt.Name) then
+        return true
+    end
+    local current = prompt.Parent
+    for _ = 1, 5 do
+        if not current or current == Workspace then break end
+        if textLooksLikeSell(current.Name) then return true end
+        current = current.Parent
+    end
+    return false
+end
+
+local function collectSellPrompts()
+    local list, seen = {}, {}
+    local itemsFolder = Workspace:FindFirstChild("Items")
+    local function add(prompt)
+        if prompt and not seen[prompt] and prompt:IsA("ProximityPrompt")
+            and not (itemsFolder and prompt:IsDescendantOf(itemsFolder)) then
+            seen[prompt] = true
+            list[#list + 1] = prompt
+        end
+    end
+    for _, descendant in ipairs(Workspace:GetDescendants()) do
+        if descendant:IsA("ProximityPrompt") and promptLooksLikeSell(descendant) then
+            add(descendant)
+        end
+    end
+    local okTags, tags = pcall(function() return CollectionService:GetAllTags() end)
+    if okTags then
+        for _, tag in ipairs(tags) do
+            if textLooksLikeSell(tag) then
+                local okTagged, tagged = pcall(function() return CollectionService:GetTagged(tag) end)
+                if okTagged then
+                    for _, instance in ipairs(tagged) do
+                        if instance:IsA("ProximityPrompt") then
+                            add(instance)
+                        else
+                            add(instance:FindFirstChildWhichIsA("ProximityPrompt", true))
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return list
+end
+
+local function promptScore(prompt)
+    local text = (tostring(prompt.ActionText) .. " " .. tostring(prompt.ObjectText) .. " " .. prompt.Name):lower()
+    if text:find("all", 1, true) or text:find("все", 1, true) then return 2 end
+    return 1
+end
+
+local function findNearestSellPrompt(origin)
+    local best, bestPosition, bestDistance
+    for _, prompt in ipairs(collectSellPrompts()) do
+        local position = instancePosition(prompt.Parent)
+        if position then
+            local distance = (position - origin).Magnitude
+            if not bestDistance or distance < bestDistance then
+                best, bestPosition, bestDistance = prompt, position, distance
+            end
+        end
+    end
+    return best, bestPosition
+end
+
+local function findSellPromptNear(center, radius)
+    local best, bestScore, bestDistance
+    for _, prompt in ipairs(collectSellPrompts()) do
+        local position = instancePosition(prompt.Parent)
+        if position then
+            local distance = (position - center).Magnitude
+            if distance <= radius then
+                local score = promptScore(prompt)
+                if not best or score > bestScore or (score == bestScore and distance < bestDistance) then
+                    best, bestScore, bestDistance = prompt, score, distance
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function describePromptsNear(position, radius)
+    local names = {}
+    local itemsFolder = Workspace:FindFirstChild("Items")
+    for _, descendant in ipairs(Workspace:GetDescendants()) do
+        if descendant:IsA("ProximityPrompt") and not (itemsFolder and descendant:IsDescendantOf(itemsFolder)) then
+            local p = instancePosition(descendant.Parent)
+            if p and (p - position).Magnitude <= radius then
+                names[#names + 1] = (descendant.Parent and descendant.Parent.Name or "?")
+                    .. "/" .. tostring(descendant.ActionText) .. "/" .. descendant.Name
+                if #names >= 8 then break end
+            end
+        end
+    end
+    return #names > 0 and table.concat(names, "; ") or "ничего"
+end
+
+local function getFill(generation)
+    local count = readSackCount()
+    local carry
+    if CarryInventoryService then
+        local ok, result = pcall(function() return CarryInventoryService:GetInventory() end)
+        if ok then
+            local done, data = awaitResult(result, 0.8, generation)
+            if done and type(data) == "table" then carry = tonumber(data.Usage) end
+        end
+    end
+    if count == nil and carry == nil then return nil end
+    return (count or 0) + (carry or 0)
+end
+
+local function pressPrompt(prompt)
+    if type(fireproximityprompt) ~= "function" then return false end
+    pcall(function() prompt.HoldDuration = 0 end)
+    return (pcall(function() fireproximityprompt(prompt) end))
+end
+
+local function interactModel(prompt)
+    if not InteractionService then return false end
+    local target = prompt:FindFirstAncestorOfClass("Model") or prompt.Parent
+    local ok, reply = pcall(function() return InteractionService:Interact(target) end)
+    if ok then awaitResult(reply, 1.2, State.Generation) end
+    return ok
+end
+
+local function clickDetector(prompt)
+    if type(fireclickdetector) ~= "function" then return false end
+    local root = prompt:FindFirstAncestorOfClass("Model") or prompt.Parent
+    local detector = root and root:FindFirstChildWhichIsA("ClickDetector", true)
+    if not detector then return false end
+    return (pcall(function() fireclickdetector(detector) end))
+end
+
+local function waitFreed(beforeFill, generation)
+    local deadline = os.clock() + 2.5
+    while State.Running and State.Generation == generation and os.clock() < deadline do
+        task.wait(0.25)
+        local fill = getFill(generation)
+        if fill == nil then return true end -- счётчик не читается, проверить нельзя
+        if beforeFill and fill < beforeFill then return true end
+    end
+    return false
+end
+
+-- Если продавец берёт по одному предмету, жмём ещё, пока инвентарь не опустеет
+local function drain(method, prompt, generation)
+    local last = getFill(generation)
+    for _ = 1, 25 do
+        if not (State.Running and State.Generation == generation) then return end
+        if not last or last <= 0 then return end
+        pcall(method, prompt)
+        task.wait(0.5)
+        local now = getFill(generation)
+        if not now or now >= last then return end
+        last = now
+    end
+end
+
+local function sellEverything(generation)
+    local _, _, root = getCharacter()
+    if not root then return false, "Персонаж не готов" end
+
+    local beforeFill = getFill(generation)
+    local target
+    if State.SellPoint then
+        target = State.SellPoint.Position
+    else
+        local prompt, position = findNearestSellPrompt(root.Position)
+        if not prompt or not position then
+            return false, "место продажи не найдено (стань у продавца и нажми «Запомнить точку продажи»)"
+        end
+        target = position + Vector3.new(0, 3, 0)
+    end
+
+    pcall(function() LocalPlayer:RequestStreamAroundAsync(target, 1) end)
+    local moved, moveError = moveTo(target, generation)
+    if not moved then return false, moveError end
+    task.wait(0.3)
+
+    local prompt
+    local deadline = os.clock() + 4
+    while State.Running and State.Generation == generation and os.clock() < deadline do
+        prompt = findSellPromptNear(target, 30)
+        if prompt then break end
+        task.wait(0.4)
+    end
+    if not State.Running or State.Generation ~= generation then return false, "Остановлено" end
+    if not prompt then
+        return false, "рядом нет промпта продажи · рядом есть: " .. describePromptsNear(target, 40)
+    end
+
+    local methods = {pressPrompt, interactModel, clickDetector}
+    for _, method in ipairs(methods) do
+        if not (State.Running and State.Generation == generation) then
+            return false, "Остановлено"
+        end
+        if method(prompt) then
+            if waitFreed(beforeFill, generation) then
+                drain(method, prompt, generation)
+                return true
+            end
+        end
+    end
+    return false, "продавец не принял предметы (счётчик не изменился)"
+end
+
+local function handleFull(generation)
+    if not State.AutoSell then
+        return "Инвентарь полон · вернулся на точку старта. Освободи место и нажми START"
+    end
+    if State.LastSellPicked ~= nil and State.LastSellPicked == State.Picked then
+        return "Инвентарь снова полон сразу после продажи, ничего не подобрано. Остановлено"
+    end
+    setStatus("Инвентарь полон · иду продавать")
+    local sold, reason = sellEverything(generation)
+    if not State.Running or State.Generation ~= generation then return "Остановлено" end
+    if not sold then
+        return "Инвентарь полон, продать не удалось: " .. tostring(reason)
+    end
+    State.LastSellPicked = State.Picked
+    log("Продано · возвращаюсь на точку фарма")
+    teleportHome()
+    task.wait(0.3)
+    return nil
+end
+
+MainTab:CreateToggle({
+    Name = "Авто-продажа при полном инвентаре",
+    CurrentValue = true, Flag = "DTEC_AutoSell",
+    Callback = function(value) State.AutoSell = value end
+})
+MainTab:CreateButton({Name = "Запомнить точку продажи (стой у продавца)", Callback = function()
+    if State.Running then
+        log("Останови фарм перед сохранением точки продажи")
+        return
+    end
+    local _, _, root = getCharacter()
+    if not root then log("Персонаж не готов") return end
+    State.SellPoint = root.CFrame
+    log("Точка продажи сохранена")
+    pcall(function()
+        Rayfield:Notify({Title = "DTEC Bring", Content = "Точка продажи сохранена", Duration = 3})
+    end)
+end})
+MainTab:CreateButton({Name = "Сбросить точку продажи (искать автоматически)", Callback = function()
+    State.SellPoint = nil
+    log("Точка продажи сброшена")
+end})
+MainTab:CreateButton({Name = "Скан продажи (результат во вкладке Логи)", Callback = function()
+    task.spawn(function()
+        pcall(bindServices)
+        local _, _, root = getCharacter()
+        local lines = {}
+        local prompts = collectSellPrompts()
+        lines[#lines + 1] = "Промптов продажи: " .. tostring(#prompts)
+            .. " | точка: " .. tostring(State.SellPoint ~= nil)
+        for index, prompt in ipairs(prompts) do
+            if index > 6 then break end
+            local position = instancePosition(prompt.Parent)
+            local distance = (root and position) and math.floor((root.Position - position).Magnitude) or -1
+            lines[#lines + 1] = prompt:GetFullName() .. " [" .. tostring(prompt.ActionText) .. "] " .. tostring(distance) .. " studs"
+        end
+        local found = {}
+        pcall(function()
+            for label, service in pairs({
+                ToolService = ToolService,
+                InteractionService = InteractionService,
+                CarryInventoryService = CarryInventoryService,
+            }) do
+                if type(service) == "table" then
+                    for key in pairs(service) do
+                        if type(key) == "string" and key:lower():find("sell", 1, true) then
+                            found[#found + 1] = label .. "." .. key
+                        end
+                    end
+                end
+            end
+        end)
+        lines[#lines + 1] = "Методы sell: " .. (#found > 0 and table.concat(found, ", ") or "нет")
+        for _, line in ipairs(lines) do warn("[DTEC Scan] " .. line) end
+        log(table.concat(lines, "\n"))
+    end)
+end})
+
 -- DTEC v2: проверка подбора, повтор попыток, возврат на точку при полном инвентаре
 local function reasonIsFull(reason)
     return tostring(reason or ""):find("заполнен", 1, true) ~= nil
@@ -1029,8 +1337,11 @@ startCollector = function()
                             State.Processed[entry.Item] = true
                         elseif result == "full" then
                             log("Полный инвентарь: " .. tostring(reason))
-                            stopReason = "Инвентарь полон · вернулся на точку старта. Освободи место и нажми START"
-                            break
+                            local sellMessage = handleFull(generation)
+                            if sellMessage then
+                                stopReason = sellMessage
+                                break
+                            end
                         elseif result == "stopped" then
                             -- цикл завершится по условию while
                         else
