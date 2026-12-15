@@ -63,7 +63,7 @@ local function log(message)
     local line = "[DTEC Bring] " .. tostring(message)
     warn(line)
     if State.LogLabel and State.LogLabel.Parent then
-        State.LogLabel.Text = tostring(message)
+        State.LogLabel:Set(message)
     end
 end
 
@@ -705,307 +705,79 @@ local function collectWithInteraction(item, generation)
     return false, "Interact не подтвердил подбор"
 end
 
--- UI
-local gui = Instance.new("ScreenGui")
-gui.Name = "DTEC_BringCollector"
-gui.ResetOnSpawn = false
-gui.IgnoreGuiInset = true
-gui.DisplayOrder = 9999
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = playerGui
-
-local function make(className, parent, properties)
-    local object = Instance.new(className)
-    for key, value in pairs(properties or {}) do
-        object[key] = value
-    end
-    object.Parent = parent
-    return object
-end
-
-local main = make("Frame", gui, {
-    Name = "Main",
-    AnchorPoint = Vector2.new(0.5, 0.5),
-    Position = UDim2.fromScale(0.5, 0.5),
-    Size = UDim2.fromOffset(320, 495),
-    BackgroundColor3 = Color3.fromRGB(18, 24, 31),
-    BorderSizePixel = 0,
-    Active = true,
+-- Rayfield UI
+local startCollector, stopCollector
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+local Window = Rayfield:CreateWindow({
+    Name = "DTEC | Bring & Collect",
+    LoadingTitle = "Drill to Earth's Core",
+    LoadingSubtitle = "Bring Collector",
+    ConfigurationSaving = {Enabled = false},
+    Discord = {Enabled = false},
+    KeySystem = false,
 })
-make("UICorner", main, {CornerRadius = UDim.new(0, 10)})
-make("UIStroke", main, {Color = Color3.fromRGB(58, 76, 91), Thickness = 1})
+local MainTab = Window:CreateTab("Главная", 4483362458)
+local FilterTab = Window:CreateTab("Фильтры", 4483362458)
+local SettingsTab = Window:CreateTab("Настройки", 4483362458)
+local LogTab = Window:CreateTab("Логи", 4483362458)
 
-local camera = Workspace.CurrentCamera
-local scale = make("UIScale", main, {Scale = 1})
-if camera then
-    scale.Scale = math.clamp(camera.ViewportSize.X / 390, 0.78, 1)
-end
-
-local header = make("Frame", main, {
-    Name = "Header",
-    Size = UDim2.new(1, 0, 0, 42),
-    BackgroundColor3 = Color3.fromRGB(29, 42, 54),
-    BorderSizePixel = 0,
-    Active = true,
-})
-make("UICorner", header, {CornerRadius = UDim.new(0, 10)})
-local title = make("TextLabel", header, {
-    Size = UDim2.new(1, -64, 1, 0),
-    Position = UDim2.fromOffset(12, 0),
-    BackgroundTransparency = 1,
-    Text = "DTEC  |  BRING & COLLECT",
-    TextColor3 = Color3.fromRGB(230, 239, 247),
-    TextSize = 14,
-    Font = Enum.Font.GothamBold,
-    TextXAlignment = Enum.TextXAlignment.Left,
-})
-
-local closeButton = make("TextButton", header, {
-    Size = UDim2.fromOffset(34, 30),
-    Position = UDim2.new(1, -40, 0, 6),
-    BackgroundColor3 = Color3.fromRGB(150, 57, 57),
-    Text = "×",
-    TextColor3 = Color3.new(1, 1, 1),
-    TextSize = 22,
-    Font = Enum.Font.GothamBold,
-    BorderSizePixel = 0,
-})
-make("UICorner", closeButton, {CornerRadius = UDim.new(0, 7)})
-
--- Touch / mouse drag for the header.
-do
-    local dragging = false
-    local dragStart, startPosition
-    header.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            dragStart = input.Position
-            startPosition = main.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                end
-            end)
-        end
-    end)
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch) then
-            local delta = input.Position - dragStart
-            main.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X,
-                startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
-        end
-    end)
-end
-
-local statusLabel = make("TextLabel", main, {
-    Position = UDim2.fromOffset(10, 48),
-    Size = UDim2.new(1, -20, 0, 38),
-    BackgroundColor3 = Color3.fromRGB(27, 38, 48),
-    Text = "Готово к запуску",
-    TextColor3 = Color3.fromRGB(210, 224, 235),
-    TextSize = 12,
-    Font = Enum.Font.Gotham,
-    TextWrapped = true,
-    BorderSizePixel = 0,
-})
-make("UICorner", statusLabel, {CornerRadius = UDim.new(0, 6)})
+local statusParagraph = MainTab:CreateParagraph({Title = "Статус", Content = "Готово к запуску"})
+local statsParagraph = MainTab:CreateParagraph({Title = "Статистика", Content = "Поднято: 0 | Ошибок: 0"})
+local logParagraph = LogTab:CreateParagraph({Title = "Последнее событие", Content = "Ожидание запуска"})
 
 local function setStatus(message)
-    statusLabel.Text = tostring(message)
+    pcall(function() statusParagraph:Set({Title = "Статус", Content = tostring(message)}) end)
 end
-
-local settingsFrame = make("Frame", main, {
-    Position = UDim2.fromOffset(10, 92),
-    Size = UDim2.new(1, -20, 0, 68),
-    BackgroundTransparency = 1,
-})
-
-local function makeSmallButton(parent, x, y, text, callback)
-    local button = make("TextButton", parent, {
-        Position = UDim2.fromOffset(x, y),
-        Size = UDim2.fromOffset(42, 27),
-        BackgroundColor3 = Color3.fromRGB(44, 61, 76),
-        Text = text,
-        TextColor3 = Color3.fromRGB(235, 242, 248),
-        TextSize = 14,
-        Font = Enum.Font.GothamBold,
-        BorderSizePixel = 0,
-    })
-    make("UICorner", button, {CornerRadius = UDim.new(0, 5)})
-    button.Activated:Connect(callback)
-    return button
-end
-
-local speedLabel = make("TextLabel", settingsFrame, {
-    Position = UDim2.fromOffset(2, 0),
-    Size = UDim2.fromOffset(68, 27),
-    BackgroundTransparency = 1,
-    Text = "Скорость",
-    TextColor3 = Color3.fromRGB(165, 184, 199),
-    TextSize = 11,
-    Font = Enum.Font.Gotham,
-    TextXAlignment = Enum.TextXAlignment.Left,
-})
-local speedValue = make("TextLabel", settingsFrame, {
-    Position = UDim2.fromOffset(167, 0),
-    Size = UDim2.fromOffset(62, 27),
-    BackgroundTransparency = 1,
-    Text = tostring(State.Speed),
-    TextColor3 = Color3.fromRGB(235, 242, 248),
-    TextSize = 12,
-    Font = Enum.Font.GothamBold,
-})
-makeSmallButton(settingsFrame, 112, 0, "−", function()
-    State.Speed = math.max(100, State.Speed - 100)
-    speedValue.Text = tostring(State.Speed)
-end)
-makeSmallButton(settingsFrame, 242, 0, "+", function()
-    State.Speed = math.min(1500, State.Speed + 100)
-    speedValue.Text = tostring(State.Speed)
-end)
-
-local delayLabel = make("TextLabel", settingsFrame, {
-    Position = UDim2.fromOffset(2, 36),
-    Size = UDim2.fromOffset(68, 27),
-    BackgroundTransparency = 1,
-    Text = "Пауза",
-    TextColor3 = Color3.fromRGB(165, 184, 199),
-    TextSize = 11,
-    Font = Enum.Font.Gotham,
-    TextXAlignment = Enum.TextXAlignment.Left,
-})
-local delayValue = make("TextLabel", settingsFrame, {
-    Position = UDim2.fromOffset(167, 36),
-    Size = UDim2.fromOffset(62, 27),
-    BackgroundTransparency = 1,
-    Text = string.format("%.2fs", State.Delay),
-    TextColor3 = Color3.fromRGB(235, 242, 248),
-    TextSize = 12,
-    Font = Enum.Font.GothamBold,
-})
-makeSmallButton(settingsFrame, 112, 36, "−", function()
-    State.Delay = math.max(0, State.Delay - 0.05)
-    delayValue.Text = string.format("%.2fs", State.Delay)
-end)
-makeSmallButton(settingsFrame, 242, 36, "+", function()
-    State.Delay = math.min(2, State.Delay + 0.05)
-    delayValue.Text = string.format("%.2fs", State.Delay)
-end)
-
-local categoriesLabel = make("TextLabel", main, {
-    Position = UDim2.fromOffset(12, 164),
-    Size = UDim2.new(1, -24, 0, 22),
-    BackgroundTransparency = 1,
-    Text = "ФИЛЬТРЫ ПРЕДМЕТОВ",
-    TextColor3 = Color3.fromRGB(165, 184, 199),
-    TextSize = 11,
-    Font = Enum.Font.GothamBold,
-    TextXAlignment = Enum.TextXAlignment.Left,
-})
-
-local categoryFrame = make("Frame", main, {
-    Position = UDim2.fromOffset(10, 188),
-    Size = UDim2.new(1, -20, 0, 126),
-    BackgroundColor3 = Color3.fromRGB(24, 34, 44),
-    BorderSizePixel = 0,
-})
-make("UICorner", categoryFrame, {CornerRadius = UDim.new(0, 6)})
-
-local categoryButtons = {}
-local categoryNames = {"Shards", "Gear", "Valuables", "Ores", "Scrap", "Consumables", "Other", "Corpses", "Bounties"}
-local categoryTitles = {
-    Shards = "Осколки", Gear = "Снаряжение", Valuables = "Ценности", Ores = "Руды",
-    Scrap = "Металлолом", Consumables = "Расходники", Other = "Прочее",
-    Corpses = "Трупы", Bounties = "Награды",
-}
-
-local function refreshCategoryButton(name)
-    local button = categoryButtons[name]
-    if not button then return end
-    local active = State.Categories[name]
-    button.Text = (active and "✓ " or "○ ") .. categoryTitles[name]
-    button.BackgroundColor3 = active and Color3.fromRGB(40, 91, 77) or Color3.fromRGB(43, 55, 67)
-end
-
-for index, name in ipairs(categoryNames) do
-    local col = (index - 1) % 2
-    local row = math.floor((index - 1) / 2)
-    local button = make("TextButton", categoryFrame, {
-        Position = UDim2.fromOffset(7 + col * 149, 7 + row * 37),
-        Size = UDim2.fromOffset(142, 31),
-        BackgroundColor3 = Color3.fromRGB(43, 55, 67),
-        Text = "",
-        TextColor3 = Color3.fromRGB(235, 242, 248),
-        TextSize = 11,
-        Font = Enum.Font.GothamMedium,
-        BorderSizePixel = 0,
-    })
-    make("UICorner", button, {CornerRadius = UDim.new(0, 5)})
-    categoryButtons[name] = button
-    refreshCategoryButton(name)
-    button.Activated:Connect(function()
-        State.Categories[name] = not State.Categories[name]
-        refreshCategoryButton(name)
+local function refreshStats()
+    pcall(function()
+        statsParagraph:Set({Title = "Статистика", Content = "Поднято: " .. tostring(State.Picked) .. " | Ошибок: " .. tostring(State.Failed)})
     end)
 end
+State.LogLabel = {Parent = true, Set = function(_, value)
+    pcall(function() logParagraph:Set({Title = "Последнее событие", Content = tostring(value)}) end)
+end}
 
-local startButton = make("TextButton", main, {
-    Position = UDim2.fromOffset(10, 322),
-    Size = UDim2.new(0.5, -15, 0, 38),
-    BackgroundColor3 = Color3.fromRGB(39, 130, 89),
-    Text = "START",
-    TextColor3 = Color3.new(1, 1, 1),
-    TextSize = 14,
-    Font = Enum.Font.GothamBold,
-    BorderSizePixel = 0,
-})
-make("UICorner", startButton, {CornerRadius = UDim.new(0, 6)})
+MainTab:CreateButton({Name = "START · Начать сбор", Callback = function()
+    if startCollector then startCollector() end
+end})
+MainTab:CreateButton({Name = "STOP · Остановить", Callback = function()
+    if stopCollector then stopCollector("Остановлено пользователем") end
+end})
+MainTab:CreateLabel("Сбор предметов с исключением ShopItem")
 
-local stopButton = make("TextButton", main, {
-    Position = UDim2.new(0.5, 5, 0, 322),
-    Size = UDim2.new(0.5, -15, 0, 38),
-    BackgroundColor3 = Color3.fromRGB(145, 57, 57),
-    Text = "STOP",
-    TextColor3 = Color3.new(1, 1, 1),
-    TextSize = 14,
-    Font = Enum.Font.GothamBold,
-    BorderSizePixel = 0,
-})
-make("UICorner", stopButton, {CornerRadius = UDim.new(0, 6)})
-
-local statsLabel = make("TextLabel", main, {
-    Position = UDim2.fromOffset(12, 366),
-    Size = UDim2.new(1, -24, 0, 22),
-    BackgroundTransparency = 1,
-    Text = "Поднято: 0  |  Ошибок: 0",
-    TextColor3 = Color3.fromRGB(190, 207, 220),
-    TextSize = 11,
-    Font = Enum.Font.Gotham,
-    TextXAlignment = Enum.TextXAlignment.Left,
-})
-
-local logLabel = make("TextLabel", main, {
-    Position = UDim2.fromOffset(10, 390),
-    Size = UDim2.new(1, -20, 0, 92),
-    BackgroundColor3 = Color3.fromRGB(24, 34, 44),
-    Text = "Ожидание запуска",
-    TextColor3 = Color3.fromRGB(165, 184, 199),
-    TextSize = 10,
-    Font = Enum.Font.Code,
-    TextWrapped = true,
-    TextYAlignment = Enum.TextYAlignment.Top,
-    BorderSizePixel = 0,
-})
-make("UICorner", logLabel, {CornerRadius = UDim.new(0, 6)})
-State.LogLabel = logLabel
-
-local function refreshStats()
-    statsLabel.Text = "Поднято: " .. tostring(State.Picked) .. "  |  Ошибок: " .. tostring(State.Failed)
+local titles = {
+    Shards="Осколки", Gear="Снаряжение", Valuables="Ценности",
+    Ores="Руды", Scrap="Металлолом", Consumables="Расходники",
+    Other="Прочее", Corpses="Трупы", Bounties="Награды"
+}
+for name, title in pairs(titles) do
+    FilterTab:CreateToggle({
+        Name = title,
+        CurrentValue = State.Categories[name],
+        Flag = "DTEC_" .. name,
+        Callback = function(value) State.Categories[name] = value end
+    })
 end
 
-local function stopCollector(reason)
+SettingsTab:CreateSlider({
+    Name = "Скорость телепорта", Range = {100, 1500},
+    Increment = 50, Suffix = " studs/s",
+    CurrentValue = State.Speed, Flag = "DTEC_Speed",
+    Callback = function(value) State.Speed = value end
+})
+SettingsTab:CreateSlider({
+    Name = "Пауза между предметами", Range = {0, 2},
+    Increment = 0.05, Suffix = " сек",
+    CurrentValue = State.Delay, Flag = "DTEC_Delay",
+    Callback = function(value) State.Delay = value end
+})
+SettingsTab:CreateButton({Name = "Закрыть меню", Callback = function()
+    if stopCollector then stopCollector("Меню закрыто") end
+    State.Closed = true
+    pcall(function() Rayfield:Destroy() end)
+end})
+
+stopCollector = function(reason)
     State.Running = false
     State.Generation = State.Generation + 1
     clearDragTarget()
@@ -1064,7 +836,7 @@ local function processItem(entry, generation)
     return success == true, reason
 end
 
-local function startCollector()
+startCollector = function()
     if State.Running then return end
     State.Generation = State.Generation + 1
     local generation = State.Generation
@@ -1130,22 +902,5 @@ local function startCollector()
     end)
 end
 
-startButton.Activated:Connect(startCollector)
-stopButton.Activated:Connect(function()
-    stopCollector("Остановлено пользователем")
-end)
-closeButton.Activated:Connect(function()
-    stopCollector("Меню закрыто")
-    State.Closed = true
-    if gui and gui.Parent then gui:Destroy() end
-end)
-
-gui.Destroying:Connect(function()
-    State.Closed = true
-    State.Running = false
-    State.Generation = State.Generation + 1
-    clearDragTarget()
-    restoreMotion(State.Motion)
-end)
-
+Rayfield:Notify({Title = "DTEC Bring", Content = "Rayfield меню загружено", Duration = 4})
 log("Загружено | PlaceId " .. tostring(game.PlaceId) .. " | Нажми START")
